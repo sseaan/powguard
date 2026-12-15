@@ -38,6 +38,34 @@ func TestMigrationsIdempotent(t *testing.T) {
 	}
 }
 
+func TestSiteInitializationState(t *testing.T) {
+	sites, _, _, _, _, _ := openTestDB(t)
+	if has, err := sites.HasAnySites(); err != nil || has {
+		t.Fatalf("new db: %t %v", has, err)
+	}
+	if err := sites.Create(&model.Site{Slug: "disabled"}); err != nil {
+		t.Fatal(err)
+	}
+	if has, err := sites.HasAnySites(); err != nil || !has {
+		t.Fatalf("disabled: %t %v", has, err)
+	}
+	if slug, err := sites.FirstEnabledSlug(); err != nil || slug != "" {
+		t.Fatalf("disabled: %q %v", slug, err)
+	}
+	if err := sites.Create(&model.Site{Slug: "enabled", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if slug, err := sites.FirstEnabledSlug(); err != nil || slug != "enabled" {
+		t.Fatalf("enabled: %q %v", slug, err)
+	}
+	if err := sites.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sites.HasAnySites(); err == nil {
+		t.Fatal("query errors must propagate")
+	}
+}
+
 func TestSiteCRUD(t *testing.T) {
 	sites, _, _, _, _, _ := openTestDB(t)
 

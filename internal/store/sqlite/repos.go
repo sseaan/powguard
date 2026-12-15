@@ -4,8 +4,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
+	"github.com/sseaan/powguard/internal/security/secretbox"
 	"github.com/sseaan/powguard/internal/store/model"
 )
 
@@ -41,25 +43,68 @@ func scanSite(row interface{ Scan(...any) error }) (*model.Site, error) {
 	return s, nil
 }
 
-// Create 插入站点。
+var ErrSlugExists = errors.New("sqlite: site slug already exists")
+
+type executor interface {
+	Exec(string, ...any) (sql.Result, error)
+}
+
+// Create 只插入站点行。业务建站使用 CreateWithSecrets。
 func (r *SiteRepo) Create(s *model.Site) error {
+	return insertSite(r.db, s)
+}
+
+// CreateWithSecrets 原子写入站点和两条密文，提交成功后才向调用方发布 ID。
+func (r *SiteRepo) CreateWithSecrets(s *model.Site, verify, signing string) error {
+	tx, err := r.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	row := *s
+	if err := insertSite(tx, &row); err != nil {
+		return err
+	}
+	for _, secret := range []model.SiteSecret{
+		{SiteID: row.ID, Field: model.FieldSiteVerify, Ciphertext: verify, SchemaVersion: secretbox.AADSchema},
+		{SiteID: row.ID, Field: model.FieldSigning, Ciphertext: signing, SchemaVersion: secretbox.AADSchema},
+	} {
+		if err := putSecret(tx, &secret); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	*s = row
+	return nil
+}
+
+func insertSite(db executor, s *model.Site) error {
 	now := model.NowMs()
 	if s.CreatedAt == 0 {
 		s.CreatedAt = now
 	}
 	s.UpdatedAt = now
-	res, err := r.db.Exec(`INSERT INTO sites (slug, protocol, name, enabled, challenge_count,
+	res, err := db.Exec(`INSERT INTO sites (slug, protocol, name, enabled, challenge_count,
 		challenge_size, challenge_difficulty, challenge_ttl_ms, token_ttl_ms,
 		cors_allow_all, cors_origins, rate_limit_per_window, rate_limit_window_ms, created_at, updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(slug) DO NOTHING`,
 		s.Slug, model.ProtocolOrDefault(s.Protocol), s.Name, b2i(s.Enabled), s.ChallengeCount, s.ChallengeSize,
 		s.ChallengeDifficulty, s.ChallengeTTL, s.TokenTTL, b2i(s.CORSAllowAll), joinOrigins(s.CORSOrigins),
 		s.RateLimitPerWindow, s.RateLimitWindowMs, s.CreatedAt, s.UpdatedAt)
 	if err != nil {
 		return fmt.Errorf("sqlite: create site %s: %w", s.Slug, err)
 	}
-	s.ID, _ = res.LastInsertId()
-	return nil
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrSlugExists
+	}
+	s.ID, err = res.LastInsertId()
+	return err
 }
 
 // GetBySlug 返回未软删除的站点。
@@ -125,7 +170,24 @@ func (r *SiteRepo) SoftDelete(slug string) error {
 	return nil
 }
 
-// Count 返回未软删除站点数（启动 bootstrap 判定用）。
+// HasAnySites 判断是否已初始化过，停用或软删除的站点也计入。
+func (r *SiteRepo) HasAnySites() (bool, error) {
+	var exists bool
+	err := r.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM sites)`).Scan(&exists)
+	return exists, err
+}
+
+// FirstEnabledSlug 供演示页选择可用的默认站点，无可用站点时返回空串。
+func (r *SiteRepo) FirstEnabledSlug() (string, error) {
+	var slug string
+	err := r.db.QueryRow(`SELECT slug FROM sites WHERE enabled=1 AND deleted=0 ORDER BY slug LIMIT 1`).Scan(&slug)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return slug, err
+}
+
+// Count 返回未软删除站点数。
 func (r *SiteRepo) Count() (int, error) {
 	var n int
 	err := r.db.QueryRow(`SELECT COUNT(*) FROM sites WHERE deleted = 0`).Scan(&n)
@@ -166,16 +228,23 @@ func NewSecretRepo(db *sql.DB) *SecretRepo { return &SecretRepo{db: db} }
 
 // Put 写入（覆盖）一条密文。
 func (r *SecretRepo) Put(sec *model.SiteSecret) error {
+	return putSecret(r.db, sec)
+}
+
+func putSecret(db executor, sec *model.SiteSecret) error {
 	if sec.RotatedAt == 0 {
 		sec.RotatedAt = model.NowMs()
 	}
-	_, err := r.db.Exec(`INSERT INTO site_secrets (site_id, field, ciphertext, schema_version, rotated_at)
+	res, err := db.Exec(`INSERT INTO site_secrets (site_id, field, ciphertext, schema_version, rotated_at)
 		VALUES (?,?,?,?,?)
 		ON CONFLICT(site_id, field) DO UPDATE SET
 			ciphertext=excluded.ciphertext, schema_version=excluded.schema_version, rotated_at=excluded.rotated_at`,
 		sec.SiteID, sec.Field, sec.Ciphertext, sec.SchemaVersion, sec.RotatedAt)
 	if err != nil {
 		return fmt.Errorf("sqlite: put secret site=%d field=%s: %w", sec.SiteID, sec.Field, err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return fmt.Errorf("sqlite: secret not written site=%d field=%s", sec.SiteID, sec.Field)
 	}
 	return nil
 }
@@ -287,6 +356,20 @@ func (r *SettingsRepo) Get(key string) (string, bool, error) {
 		return "", false, err
 	}
 	return v, true, nil
+}
+
+// EventRetentionDays 供后台清理和实例设置共用。读取错误时跳过清理，避免误删。
+func (r *SettingsRepo) EventRetentionDays() (int, error) {
+	raw, ok, err := r.Get(model.SettingEventRetentionDays)
+	if err != nil {
+		return 0, err
+	}
+	if ok {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 && int64(n) <= (1<<63-1)/86400000 {
+			return n, nil
+		}
+	}
+	return model.DefaultEventRetentionDays, nil
 }
 
 func (r *SettingsRepo) Put(key, value string) error {

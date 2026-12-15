@@ -153,6 +153,7 @@ type RateLimiter struct {
 type windowState struct {
 	windowStart int64
 	count       int
+	expiresAt   int64
 }
 
 func NewRateLimiter() *RateLimiter {
@@ -168,10 +169,11 @@ func (l *RateLimiter) Allow(key string, limit int, windowMs, nowMs int64) bool {
 	defer l.mu.Unlock()
 	st, ok := l.m[key]
 	if !ok || nowMs-st.windowStart >= windowMs {
-		l.m[key] = windowState{windowStart: nowMs, count: 1}
+		l.m[key] = windowState{windowStart: nowMs, count: 1, expiresAt: nowMs + windowMs}
 		return true
 	}
 	st.count++
+	st.expiresAt = st.windowStart + windowMs
 	l.m[key] = st
 	return st.count <= limit
 }
@@ -182,6 +184,21 @@ func (l *RateLimiter) Cleanup(nowMs, windowMs int64) int {
 	n := 0
 	for k, st := range l.m {
 		if nowMs-st.windowStart >= windowMs {
+			delete(l.m, k)
+			n++
+		}
+	}
+	l.mu.Unlock()
+	return n
+}
+
+// CleanupExpired 按每条记录自身的到期时间清理，返回清理数量。
+// 到期判定与 Allow/Cleanup 一致：now >= expiresAt 视为已过期。
+func (l *RateLimiter) CleanupExpired(now int64) int {
+	l.mu.Lock()
+	n := 0
+	for k, st := range l.m {
+		if st.expiresAt <= now {
 			delete(l.m, k)
 			n++
 		}

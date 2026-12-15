@@ -30,6 +30,9 @@ func usageOps() {
         生成一致性快照（VACUUM INTO，可在服务运行时执行）。
         必须与 POWGUARD_MASTER_KEY 分开存放并成对备份。
 
+  powguard check-db    --db <path>
+        只读检查表结构、迁移版本及 SQLite 完整性。
+
   powguard verify-keys --db <path> --master-key <hex|b64>
         校验库中全部密文能否用给定 master key 解密（部署健康检查）。
 
@@ -71,7 +74,7 @@ func runOps(args []string) (handled bool, code int) {
 			fmt.Fprintf(os.Stderr, "新 master key 无效：%v\n", err)
 			return true, 1
 		}
-		db, err := sqlite.Open(dbPath)
+		db, err := sqlite.OpenExisting(dbPath)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "打开数据库失败：%v\n", err)
 			return true, 1
@@ -83,7 +86,7 @@ func runOps(args []string) (handled bool, code int) {
 			return true, 1
 		}
 		if err := sqlite.VerifyAllSecrets(db, newBox); err != nil {
-			fmt.Fprintf(os.Stderr, "轮换后校验失败：%v\n", err)
+			fmt.Fprintf(os.Stderr, "轮换已提交，后续校验失败：%v\n", err)
 			return true, 1
 		}
 		fmt.Printf("轮换完成：%d 个站点、%d 条密文；请更新 POWGUARD_MASTER_KEY 并重启服务\n", res.Sites, res.Secrets)
@@ -96,7 +99,7 @@ func runOps(args []string) (handled bool, code int) {
 			return true, 2
 		}
 		dbPath, out := vals[0], vals[1]
-		db, err := sqlite.Open(dbPath)
+		db, err := sqlite.OpenExistingReadOnly(dbPath)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "打开数据库失败：%v\n", err)
 			return true, 1
@@ -106,7 +109,26 @@ func runOps(args []string) (handled bool, code int) {
 			fmt.Fprintf(os.Stderr, "备份失败：%v\n", err)
 			return true, 1
 		}
-		fmt.Printf("备份完成：%s（请与 POWGUARD_MASTER_KEY 一起异地保存）\n", out)
+		fmt.Printf("备份完成：%s（请与 POWGUARD_MASTER_KEY 成对备份、分开存放）\n", out)
+		return true, 0
+
+	case "check-db":
+		vals, ok := need(flags, "db")
+		if !ok {
+			return true, 2
+		}
+		db, err := sqlite.OpenExistingReadOnly(vals[0])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "打开数据库失败：%v\n", err)
+			return true, 1
+		}
+		defer db.Close()
+		var result string
+		if err := db.QueryRow(`PRAGMA quick_check`).Scan(&result); err != nil || result != "ok" {
+			fmt.Fprintf(os.Stderr, "SQLite 完整性检查失败：%s %v\n", result, err)
+			return true, 1
+		}
+		fmt.Println("数据库结构及完整性检查通过")
 		return true, 0
 
 	case "verify-keys":
@@ -121,7 +143,7 @@ func runOps(args []string) (handled bool, code int) {
 			fmt.Fprintf(os.Stderr, "master key 无效：%v\n", err)
 			return true, 1
 		}
-		db, err := sqlite.Open(dbPath)
+		db, err := sqlite.OpenExistingReadOnly(dbPath)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "打开数据库失败：%v\n", err)
 			return true, 1
@@ -131,10 +153,16 @@ func runOps(args []string) (handled bool, code int) {
 			fmt.Fprintf(os.Stderr, "校验失败：%v\n", err)
 			return true, 1
 		}
-		fmt.Println("校验通过：全部密文可用该 master key 解密")
+		var count int
+		if err := db.QueryRow(`SELECT count(*) FROM site_secrets`).Scan(&count); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return true, 1
+		}
+		fmt.Printf("校验通过：%d 条密文\n", count)
 		return true, 0
 	}
-	return false, 0
+	usageOps()
+	return true, 2
 }
 
 // parseFlags 解析 --key value 形式（避免引入 flag 的全局状态）。

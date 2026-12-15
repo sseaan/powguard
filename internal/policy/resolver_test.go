@@ -2,6 +2,7 @@ package policy
 
 import (
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -110,6 +111,62 @@ func TestResolveCachingAndInvalidate(t *testing.T) {
 	r.Invalidate("cache")
 	if site, _ := r.Resolve("cache"); site.Secret != "v2" {
 		t.Errorf("失效后应读到新值：%q", site.Secret)
+	}
+}
+
+func TestResolveInvalidateConcurrentNoStaleBackfill(t *testing.T) {
+	cases := []struct {
+		name       string
+		invalidate func(*DBResolver, string)
+	}{
+		{"Invalidate", (*DBResolver).Invalidate},
+		{"InvalidateAll", func(r *DBResolver, _ string) { r.InvalidateAll() }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r, sites, secrets, box := newResolver(t)
+			m := seedSite(t, sites, secrets, box, "race", "v1")
+
+			loaded := make(chan struct{})
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			releaseFn := func() { releaseOnce.Do(func() { close(release) }) }
+			defer releaseFn()
+
+			r.beforeStore = func(slug string) {
+				if slug == "race" {
+					close(loaded)
+					<-release
+				}
+			}
+
+			done := make(chan *Site, 1)
+			go func() {
+				site, _ := r.Resolve("race")
+				done <- site
+			}()
+			<-loaded
+
+			// 在读库完成、尚未回填缓存时更新并失效。
+			v2, err := box.Seal([]byte("v2"), "race", model.FieldSiteVerify)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := secrets.Put(&model.SiteSecret{SiteID: m.ID, Field: model.FieldSiteVerify, Ciphertext: v2, SchemaVersion: 1}); err != nil {
+				t.Fatal(err)
+			}
+			tc.invalidate(r, "race")
+			releaseFn()
+			if site := <-done; site == nil || site.Secret != "v1" {
+				t.Fatalf("在途解析应返回读到的旧值：%+v", site)
+			}
+
+			r.beforeStore = nil
+			site, ok := r.Resolve("race")
+			if !ok || site.Secret != "v2" {
+				t.Fatalf("失效后不应回填旧值，得到：%+v", site)
+			}
+		})
 	}
 }
 

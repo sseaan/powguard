@@ -21,7 +21,11 @@ type DBResolver struct {
 	box     *secretbox.Box
 
 	mu    sync.RWMutex
+	gen   uint64 // 每次失效递增；防止并发读库的旧结果在失效后回填
 	cache map[string]dbCacheEntry
+
+	// beforeStore 仅用于测试注入并发窗口；生产为 nil。
+	beforeStore func(slug string)
 }
 
 type dbCacheEntry struct {
@@ -41,6 +45,7 @@ func NewDBResolver(sites *sqlite.SiteRepo, secrets *sqlite.SecretRepo, box *secr
 // Resolve 返回站点的运行时策略；未知/禁用/软删除站点返回 false。
 func (r *DBResolver) Resolve(slug string) (*Site, bool) {
 	r.mu.RLock()
+	gen := r.gen
 	if e, ok := r.cache[slug]; ok && time.Since(e.at) < ResolveCacheTTL {
 		r.mu.RUnlock()
 		return e.site, e.site.Enabled
@@ -56,8 +61,15 @@ func (r *DBResolver) Resolve(slug string) (*Site, bool) {
 		return nil, false
 	}
 
+	if r.beforeStore != nil {
+		r.beforeStore(slug)
+	}
+
 	r.mu.Lock()
-	r.cache[slug] = dbCacheEntry{site: site, at: time.Now()}
+	// 读库期间发生过 Invalidate/InvalidateAll 时丢弃旧结果，不回填缓存。
+	if r.gen == gen {
+		r.cache[slug] = dbCacheEntry{site: site, at: time.Now()}
+	}
 	r.mu.Unlock()
 	return site, site.Enabled
 }
@@ -100,6 +112,7 @@ func (r *DBResolver) build(m *model.Site) (*Site, bool) {
 // Invalidate 失效单站点缓存（admin 修改后调用）。
 func (r *DBResolver) Invalidate(slug string) {
 	r.mu.Lock()
+	r.gen++
 	delete(r.cache, slug)
 	r.mu.Unlock()
 }
@@ -107,6 +120,7 @@ func (r *DBResolver) Invalidate(slug string) {
 // InvalidateAll 失效全部缓存。
 func (r *DBResolver) InvalidateAll() {
 	r.mu.Lock()
+	r.gen++
 	r.cache = make(map[string]dbCacheEntry)
 	r.mu.Unlock()
 }
