@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -128,7 +129,15 @@ func TestFormat2RedeemReasons(t *testing.T) {
 	_, m := e.post("/fmt2/challenge", nil)
 	token, challenges := challengeV2(t, m)
 	solutions := solveV2(t, challenges)
-	solutions[0] = map[string]any{"nonce": solutions[0]["nonce"].(int64) + 1}
+	// 不能简单 +1：难度前缀约 1/16 概率仍会命中，改为找到确定不匹配的 nonce。
+	bad := solutions[0]["nonce"].(int64) + 1
+	for sha256pow.Matches(challenges[0]["salt"], strconv.FormatInt(bad, 10), challenges[0]["target"]) {
+		bad++
+	}
+	if sha256pow.Matches(challenges[0]["salt"], strconv.FormatInt(bad, 10), challenges[0]["target"]) {
+		t.Fatal("构造错误 nonce 失败")
+	}
+	solutions[0] = map[string]any{"nonce": bad}
 	resp, rd := e.post("/fmt2/redeem", map[string]any{"token": token, "solutions": solutions})
 	if resp.StatusCode != 403 || rd["error"] != "Invalid solution" {
 		t.Fatalf("错误解应 403 Invalid solution：%v %v", resp, rd)
