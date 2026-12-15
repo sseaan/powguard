@@ -38,9 +38,10 @@ type caseEntry2 struct {
 }
 
 type casesFile struct {
-	Source string       `json:"source"`
-	Secret string       `json:"secret"`
-	Cases  []caseEntry2 `json:"cases"`
+	Source      string       `json:"source"`
+	Secret      string       `json:"secret"`
+	GeneratedAt int64        `json:"generatedAt"`
+	Cases       []caseEntry2 `json:"cases"`
 }
 
 type cryptoFile struct {
@@ -65,11 +66,21 @@ type cryptoFile struct {
 	} `json:"gcm"`
 }
 
+func fixturePath(rel ...string) string {
+	parts := rel
+	if dir := os.Getenv("POWGUARD_FIXTURE_DIR"); dir != "" {
+		parts = append([]string{dir}, rel...)
+	} else {
+		parts = append([]string{"..", "..", "..", "testdata"}, rel...)
+	}
+	return filepath.Join(parts...)
+}
+
 func loadCases(t *testing.T) casesFile {
 	t.Helper()
-	data, err := os.ReadFile("../../../testdata/format2/cases.json")
+	data, err := os.ReadFile(fixturePath("format2", "cases.json"))
 	if err != nil {
-		t.Fatalf("读取 fixture 失败：%v", err)
+		t.Fatalf("读取 fixture 失败（先运行 make oracle 或 make fixtures）：%v", err)
 	}
 	var f casesFile
 	if err := json.Unmarshal(data, &f); err != nil {
@@ -78,14 +89,17 @@ func loadCases(t *testing.T) casesFile {
 	if f.Source != "capjs-core@0.1.18" {
 		t.Fatalf("fixture 来源变化：%q", f.Source)
 	}
+	if f.GeneratedAt <= 0 {
+		t.Fatalf("fixture 缺少 generatedAt")
+	}
 	return f
 }
 
 func loadCrypto(t *testing.T) cryptoFile {
 	t.Helper()
-	data, err := os.ReadFile("../../../testdata/format2/crypto.json")
+	data, err := os.ReadFile(fixturePath("format2", "crypto.json"))
 	if err != nil {
-		t.Fatalf("读取 fixture 失败：%v", err)
+		t.Fatalf("读取 fixture 失败（先运行 make oracle 或 make fixtures）：%v", err)
 	}
 	var f cryptoFile
 	if err := json.Unmarshal(data, &f); err != nil {
@@ -128,10 +142,19 @@ func TestOfficialLifecycle(t *testing.T) {
 		t.Fatal("缺少 sha256_lifecycle")
 	}
 
-	res := Validate(RedeemBody{Token: c.Challenge.Token, Solutions: solutionsRaw(t, c.Solutions)},
-		ValidateOptions{Secret: []byte(f.Secret), Scope: "twikoo"})
+	body := RedeemBody{Token: c.Challenge.Token, Solutions: solutionsRaw(t, c.Solutions)}
+	opts := ValidateOptions{Secret: []byte(f.Secret), Scope: "twikoo", NowMs: f.GeneratedAt}
+	res := Validate(body, opts)
 	if !res.Success {
 		t.Fatalf("Go 校验官方挑战失败：%s", res.Reason)
+	}
+	opts.NowMs = c.Challenge.Expires
+	if !Validate(body, opts).Success {
+		t.Error("到期毫秒应仍有效")
+	}
+	opts.NowMs++
+	if expired := Validate(body, opts); expired.Success || expired.Reason != ReasonExpired {
+		t.Errorf("超过到期时间应返回 expired，得到 %q", expired.Reason)
 	}
 	// scope 透传
 	if res.Scope != "twikoo" {
@@ -200,7 +223,7 @@ func TestFailureReasons(t *testing.T) {
 		} else {
 			body.Solutions = solutionsRaw(t, c.Solutions)
 		}
-		res := Validate(body, ValidateOptions{Secret: []byte(f.Secret), Scope: tt.scope})
+		res := Validate(body, ValidateOptions{Secret: []byte(f.Secret), Scope: tt.scope, NowMs: f.GeneratedAt})
 		if res.Success || res.Reason != tt.wantGo {
 			t.Errorf("[%s] Go reason %q != 官方 %q", tt.name, res.Reason, reasonOf(tt.wantOff))
 		}
@@ -237,7 +260,7 @@ func TestFailureReasons(t *testing.T) {
 		{"empty", RedeemBody{Token: good, Solutions: []json.RawMessage{}}, ReasonBadSolutions},
 	}
 	for _, tc := range cases {
-		res := Validate(tc.body, ValidateOptions{Secret: []byte(f.Secret)})
+		res := Validate(tc.body, ValidateOptions{Secret: []byte(f.Secret), NowMs: f.GeneratedAt})
 		if res.Success || res.Reason != tc.want {
 			t.Errorf("[%s] Go reason %q != %q", tc.label, res.Reason, tc.want)
 		}
@@ -246,7 +269,7 @@ func TestFailureReasons(t *testing.T) {
 	// 错误 secret / scope 不匹配
 	ss := byName["secret_and_scope"]
 	res := Validate(RedeemBody{Token: ss.Challenge.Token, Solutions: solutionsRaw(t, ss.Solutions)},
-		ValidateOptions{Secret: []byte("another-secret-value-16bytes!!")})
+		ValidateOptions{Secret: []byte("another-secret-value-16bytes!!"), NowMs: f.GeneratedAt})
 	if res.Success || res.Reason != ReasonInvalidToken {
 		t.Errorf("错误 secret：Go %q", res.Reason)
 	}
@@ -254,7 +277,7 @@ func TestFailureReasons(t *testing.T) {
 		t.Errorf("官方错误 secret 语义变化：%v", ss.WrongSecret)
 	}
 	res = Validate(RedeemBody{Token: ss.Challenge.Token, Solutions: solutionsRaw(t, ss.Solutions)},
-		ValidateOptions{Secret: []byte(f.Secret), Scope: "othersite"})
+		ValidateOptions{Secret: []byte(f.Secret), Scope: "othersite", NowMs: f.GeneratedAt})
 	if res.Success || res.Reason != ReasonScopeMismatch {
 		t.Errorf("scope 错配（token 无 sk 但期望 othersite）：Go %q", res.Reason)
 	}
@@ -273,9 +296,9 @@ func TestFailureReasons(t *testing.T) {
 		return true
 	}
 	r1 := Validate(RedeemBody{Token: cn.Challenge.Token, Solutions: solutionsRaw(t, cn.Solutions)},
-		ValidateOptions{Secret: []byte(f.Secret), ConsumeNonce: consume})
+		ValidateOptions{Secret: []byte(f.Secret), ConsumeNonce: consume, NowMs: f.GeneratedAt})
 	r2 := Validate(RedeemBody{Token: cn.Challenge.Token, Solutions: solutionsRaw(t, cn.Solutions)},
-		ValidateOptions{Secret: []byte(f.Secret), ConsumeNonce: consume})
+		ValidateOptions{Secret: []byte(f.Secret), ConsumeNonce: consume, NowMs: f.GeneratedAt})
 	if !r1.Success {
 		t.Errorf("首次消费应成功，得到 %q", r1.Reason)
 	}
@@ -377,14 +400,24 @@ func TestGCMInterop(t *testing.T) {
 	}
 }
 
+// oracleUnavailable 在隔离环境跳过互操作；CI/`make oracle` 通过
+// POWGUARD_REQUIRE_ORACLE=1 强制失败，确保 GoToOfficialDirection 实际执行。
+func oracleUnavailable(t *testing.T, format string, args ...any) {
+	t.Helper()
+	if os.Getenv("POWGUARD_REQUIRE_ORACLE") == "1" {
+		t.Fatalf(format, args...)
+	}
+	t.Skipf(format, args...)
+}
+
 // TestGoToOfficialDirection 「Go 生成 → 官方验证」互操作（依赖 node；无 node 跳过）。
 func TestGoToOfficialDirection(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {
-		t.Skip("未安装 node，跳过官方 oracle 互操作")
+		oracleUnavailable(t, "未安装 node，跳过官方 oracle 互操作")
 	}
 	if _, err := os.Stat("../../../tools/oracle/node_modules/@cap.js/server"); err != nil {
-		t.Skip("tools/oracle 依赖未安装（cd tools/oracle && npm ci），跳过官方 oracle 互操作")
+		oracleUnavailable(t, "tools/oracle 依赖未安装（cd tools/oracle && npm ci --ignore-scripts），跳过官方 oracle 互操作")
 	}
 
 	// Go 生成 format-2 挑战并求解

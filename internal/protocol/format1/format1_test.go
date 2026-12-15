@@ -3,8 +3,8 @@ package format1
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"testing"
-	"time"
 )
 
 type caseConfig struct {
@@ -66,15 +66,26 @@ type caseEntry struct {
 }
 
 type casesFile struct {
-	Source string      `json:"source"`
-	Cases  []caseEntry `json:"cases"`
+	Source      string      `json:"source"`
+	GeneratedAt int64       `json:"generatedAt"`
+	Cases       []caseEntry `json:"cases"`
+}
+
+func fixturePath(rel ...string) string {
+	parts := rel
+	if dir := os.Getenv("POWGUARD_FIXTURE_DIR"); dir != "" {
+		parts = append([]string{dir}, rel...)
+	} else {
+		parts = append([]string{"..", "..", "..", "testdata"}, rel...)
+	}
+	return filepath.Join(parts...)
 }
 
 func loadCases(t *testing.T) casesFile {
 	t.Helper()
-	data, err := os.ReadFile("../../../testdata/format1/cases.json")
+	data, err := os.ReadFile(fixturePath("format1", "cases.json"))
 	if err != nil {
-		t.Fatalf("读取 fixture 失败（先运行 tools/oracle/gen-fixtures.mjs）：%v", err)
+		t.Fatalf("读取 fixture 失败（先运行 make oracle 或 make fixtures）：%v", err)
 	}
 	var f casesFile
 	if err := json.Unmarshal(data, &f); err != nil {
@@ -82,6 +93,9 @@ func loadCases(t *testing.T) casesFile {
 	}
 	if f.Source != "@cap.js/server@4.0.5" {
 		t.Fatalf("fixture 来源变化：%q", f.Source)
+	}
+	if f.GeneratedAt <= 0 {
+		t.Fatalf("fixture 缺少 generatedAt")
 	}
 	return f
 }
@@ -178,8 +192,8 @@ func TestExpiredChallenge(t *testing.T) {
 	if c.Redeem["success"] != false {
 		t.Error("官方对过期挑战应失败")
 	}
-	if stateOf(c).Expires >= time.Now().UnixMilli() {
-		t.Fatal("fixture 过期挑战的 expires 已在未来（重跑 gen-fixtures）")
+	if stateOf(c).Expires >= f.GeneratedAt {
+		t.Fatal("fixture 过期挑战的 expires 不早于 generatedAt（重跑 make fixtures）")
 	}
 	// 解本身正确（过期判定属于存储/HTTP 层）
 	if err := VerifySolutions(c.Challenge.Token, stateOf(c), solutionsStrings(c.Solutions)); err != nil {

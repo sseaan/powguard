@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4.4.0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5.6.0
+        with:
+          go-version-file: go.mod
+
+      - name: Setup Node
+        uses: actions/setup-node@v4.4.0
+        with:
+          node-version: "22.12.0"
+
+      - name: Format check
+        run: make fmt-check
+
+      - name: Vet
+        run: make vet
+
+      - name: Race
+        run: make race
+
+      - name: Coverage
+        run: make coverage
+
+      - name: Install oracle dependencies
+        run: cd tools/oracle && npm ci --ignore-scripts
+
+      - name: Oracle
+        run: make oracle
+
+      - name: Integration tests
+        run: make integration
+
+      - name: Linux build
+        run: make linux
+
+      - name: Shell syntax
+        run: |
+          for script in deploy/*.sh; do
+            bash -n "$script"
+          done
+
+      - name: Web tests
+        run: node --test web/tests/*.test.mjs

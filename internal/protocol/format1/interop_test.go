@@ -14,15 +14,25 @@ import (
 	"github.com/sseaan/powguard/internal/protocol/sha256pow"
 )
 
+// oracleUnavailable 在隔离环境跳过互操作；CI/`make oracle` 通过
+// POWGUARD_REQUIRE_ORACLE=1 强制失败，确保 GoToOfficialDirection 实际执行。
+func oracleUnavailable(t *testing.T, format string, args ...any) {
+	t.Helper()
+	if os.Getenv("POWGUARD_REQUIRE_ORACLE") == "1" {
+		t.Fatalf(format, args...)
+	}
+	t.Skipf(format, args...)
+}
+
 // TestGoToOfficialDirection 「Go 生成 → 官方验证」互操作（依赖 node；无 node 跳过）。
 // 官方 @cap.js/server 实例以自身的内存存储路径接受 Go 签发的挑战与解。
 func TestGoToOfficialDirection(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {
-		t.Skip("未安装 node，跳过官方 oracle 互操作")
+		oracleUnavailable(t, "未安装 node，跳过官方 oracle 互操作")
 	}
 	if _, err := os.Stat("../../../tools/oracle/node_modules/@cap.js/server"); err != nil {
-		t.Skip("tools/oracle 依赖未安装（cd tools/oracle && npm ci），跳过官方 oracle 互操作")
+		oracleUnavailable(t, "tools/oracle 依赖未安装（cd tools/oracle && npm ci --ignore-scripts），跳过官方 oracle 互操作")
 	}
 
 	now := time.Now().UnixMilli()

@@ -1,16 +1,16 @@
 /**
  * gen-fixtures.mjs —— 从官方包生成 powguard 的兼容性 fixtures。
  *
- * 产物（写入 testdata/）：
+ * 使用 --out 或 POWGUARD_FIXTURE_DIR 指定输出目录。make fixtures 显式更新 testdata/。
  *   prng/vectors.json      PRNG golden vectors（@cap.js/server 与 capjs-core 双实现交叉断言）
  *   format1/cases.json     官方 server 生成的挑战/兑换/通行 token 全生命周期向量
  *   format2/cases.json     capjs-core format-2 sha256-pow 向量（JWT + AES-GCM expected）
  *   format2/crypto.json    jwtSign 精确输出向量 + encryptGcm 解密向量
  *
- * 用法：node tools/oracle/gen-fixtures.mjs
+ * 用法：node tools/oracle/gen-fixtures.mjs [--out <目录>]
  */
 import { mkdirSync, writeFileSync } from "node:fs";
-import { createHash, randomBytes } from "node:crypto";
+import { dirname, resolve } from "node:path";
 import Cap from "@cap.js/server";
 import {
   generateChallenge,
@@ -29,18 +29,64 @@ import {
 } from "./node_modules/capjs-core/src/prng.js";
 import {
   assertPrngConsistency,
+  prngServer,
   solveFormat1,
   solveFormat2,
   sha256Hex,
 } from "./lib/prng.mjs";
 
-const ROOT = new URL("../../testdata/", import.meta.url);
+function parseOutDir(argv) {
+  let out = process.env.POWGUARD_FIXTURE_DIR || "";
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--out" || arg === "-o") {
+      if (i + 1 >= argv.length || argv[i + 1] === "") {
+        console.error("--out 需要一个目录参数");
+        process.exit(2);
+      }
+      out = argv[++i];
+    } else if (arg.startsWith("--out=")) {
+      out = arg.slice("--out=".length);
+    } else if (arg === "--help" || arg === "-h") {
+      console.error("用法：node tools/oracle/gen-fixtures.mjs --out <目录>");
+      process.exit(0);
+    } else {
+      console.error(`未知参数：${arg}`);
+      console.error("用法：node tools/oracle/gen-fixtures.mjs --out <目录>");
+      process.exit(2);
+    }
+  }
+  if (out === "") {
+    console.error("--out 不能为空");
+    process.exit(2);
+  }
+  return out;
+}
+
+const ROOT = resolve(parseOutDir(process.argv.slice(2)));
+
 const write = (rel, data) => {
-  const path = new URL(rel, ROOT);
-  mkdirSync(new URL(".", path), { recursive: true });
+  const path = resolve(ROOT, rel);
+  mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, JSON.stringify(data, null, 2) + "\n");
   console.error(`wrote ${rel}`);
 };
+
+/** 负向 fixture 必须确定失败：跳过偶然也满足目标前缀的非负整数。 */
+function nonMatchingNumber(salt, target, start) {
+  let nonce = start;
+  while (sha256Hex(`${salt}${nonce}`).startsWith(target)) nonce++;
+  return nonce;
+}
+
+/** 负向 fixture 必须确定失败：跳过偶然也满足目标前缀的字符串 nonce。 */
+function nonMatchingString(salt, target, prefix = "x") {
+  let nonce = prefix;
+  for (let n = 1; sha256Hex(`${salt}${nonce}`).startsWith(target); n++) {
+    nonce = `${prefix}${n}`;
+  }
+  return nonce;
+}
 
 const now = Date.now();
 
@@ -149,7 +195,9 @@ async function format1() {
     const ch = await cap.createChallenge(conf);
     const challengeState = state.challengesList[ch.token];
     const good = solveFormat1(ch.token, ch.challenge);
-    const wrong = [good[0] + 1];
+    const salt = prngServer(`${ch.token}1`, ch.challenge.s);
+    const target = prngServer(`${ch.token}1d`, ch.challenge.d);
+    const wrong = [nonMatchingNumber(salt, target, good[0] + 1)];
     const redeemWrong = await cap.redeemChallenge({ token: ch.token, solutions: wrong });
     const redeemAgain = await cap.redeemChallenge({ token: ch.token, solutions: good });
     record("wrong_solution_burns_challenge", {
@@ -308,7 +356,12 @@ async function format2() {
     };
     const ch = await generateChallenge(secret, opts);
     const good = solveFormat2(ch.challenges);
-    const wrong = [{ nonce: good[0].nonce + 1 }];
+    const wrong = ch.challenges.map((entry, i) => {
+      const { salt, target } = entry.payload;
+      return {
+        nonce: nonMatchingNumber(salt, target, Number(good[i].nonce) + 1),
+      };
+    });
     const validate = await validateChallenge(secret, { token: ch.token, solutions: wrong });
     cases.push({ name: "wrong_solution", opts, challenge: ch, goodSolutions: good, wrongSolutions: wrong, validate });
   }
@@ -324,9 +377,11 @@ async function format2() {
       expiresMs: 365 * 24 * 60 * 60 * 1000,
     };
     const ch = await generateChallenge(secret, opts);
+    const first = ch.challenges[0].payload;
+    const wrongStringNonce = nonMatchingString(first.salt, first.target);
     const r1 = await validateChallenge(secret, { token: ch.token, solutions: [{ nonce: 1 }] });
     const r2 = await validateChallenge(secret, { token: ch.token, solutions: [1, 2] });
-    const r3 = await validateChallenge(secret, { token: ch.token, solutions: [{ nonce: "x" }, { nonce: 1 }] });
+    const r3 = await validateChallenge(secret, { token: ch.token, solutions: [{ nonce: wrongStringNonce }, { nonce: 1 }] });
     const r4 = await validateChallenge(secret, { token: ch.token, solutions: [] });
     cases.push({
       name: "malformed_solutions",

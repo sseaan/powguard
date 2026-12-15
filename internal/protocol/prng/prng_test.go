@@ -3,6 +3,7 @@ package prng
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -26,7 +27,11 @@ type vectorsFile struct {
 
 func loadVectors(t *testing.T) vectorsFile {
 	t.Helper()
-	data, err := os.ReadFile("../../../testdata/prng/vectors.json")
+	dir := os.Getenv("POWGUARD_FIXTURE_DIR")
+	if dir == "" {
+		dir = "../../../testdata"
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "prng", "vectors.json"))
 	if err != nil {
 		t.Fatalf("读取 fixture 失败（先运行 tools/oracle/gen-fixtures.mjs）：%v", err)
 	}

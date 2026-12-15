@@ -3,6 +3,8 @@
 // 当前版本只实现 format-1 与 format-2 sha256-pow；
 // 本包只声明接入契约，不提供任何半成品实现 —— 新协议必须自带 fixture、
 // 官方 oracle 双向对拍和真实浏览器测试后才允许注册启用。
+// 预留扩展契约：当前生产路径只用 format-1 / format-2 的专用实现，尚无调用方。
+// 等真实接入第二种协议时再决定是否把此注册表接入校验流程，不提前增加运行时分支。
 package provider
 
 import "encoding/json"
