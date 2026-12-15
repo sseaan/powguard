@@ -72,8 +72,9 @@ sudo systemctl status powguard --no-pager
 curl -fsS http://127.0.0.1:3000/healthz    # {"status":"ok"}
 ```
 
-首次启动若库中无站点，会用 `POWGUARD_SITE_SLUG` / `POWGUARD_SITE_SECRET` 引导首个站点
-（未设置密钥则生成临时值并打 WARN —— **生产务必先创建站点再用管理面板确认**）。
+仅当库中从未创建过站点时，服务才会用 `POWGUARD_SITE_SLUG` 和 `POWGUARD_SITE_SECRET` 引导首个站点。已有的软删除记录也计入判断。启动时若已有密文无法用实际配置的主密钥解密，服务会拒绝监听。
+
+收到 SIGTERM 后，服务通知 SSE 和维护任务退出，等待在途 HTTP 请求最多 10 秒，再给事件排空和维护收尾保留 5 秒。systemd 示例的停服时限为 20 秒。
 
 ## 5. Caddy 反向代理
 
@@ -145,7 +146,7 @@ CAP_SECRET_KEY    = <管理面板「密钥」页获取>
 
 ## 7. 备份与恢复
 
-**数据库与 master key 必须成对备份**（分开存放，同时丢失任一份都可能不可恢复）。
+**数据库与 master key 必须成对备份，分开存放。** 运维子命令只接受已有的 powguard 数据库，支持迁移版本 `0001`、`0002`。备份和校验只读打开源库。新版本 `backup` 通过同目录硬链接发布快照，备份目录所在文件系统需要支持硬链接。
 
 ```bash
 # 每日备份（可加 systemd timer / cron）
@@ -159,44 +160,44 @@ sudo BACKUP_DIR=/var/backups/powguard /path/to/deploy/backup.sh
 sudo MASTER_KEY='<master key>' ./deploy/restore.sh /var/backups/powguard/powguard-YYYYmmdd-HHMMSS.sqlite3
 ```
 
-脚本会：停服 → 校验 sha256 → 现有库连同 `-wal/-shm` 改名为 `.pre-restore*` →
-放置备份 → `powguard verify-keys` 校验密文可解 → 启动 → `/healthz` 检查。
+恢复前确认 `POWGUARD_DB_PATH` 和服务实际数据库路径一致，并将 systemd 环境文件中的主密钥设为与备份匹配的值。脚本优先读取 `MASTER_KEY`，其次读取 `POWGUARD_MASTER_KEY`。两者都为空时跳过密文预检，仍检查库结构、完整性和 HTTP 健康状态。自定义监听地址时同步设置 `HEALTH_URL`。
 
-> 停服后 WAL 仍可能含已提交数据，回滚时必须把 `.pre-restore`、`.pre-restore-wal`、
-> `.pre-restore-shm` 三件套成组放回，不能只还原主库。
+1. 脚本在数据目录内建立独立的 `<数据库>.pre-restore.XXXXXXXX` 目录并复制候选快照。输入应为 `backup` 生成的独立文件。存在 `.sha256` 时校验实际复制的内容，再运行 `check-db` 和可选的 `verify-keys`。预检失败时不停止服务。
+2. 确认 systemd 已停服后，把原库、WAL、SHM 成组移入该目录，文件名为 `previous`、`previous-wal`、`previous-shm`。候选主库通过同一文件系统上的重命名放置。整个多文件过程依靠停服与分阶段回滚保证一致性。
+3. 启动服务，检查 systemd 状态和 `/healthz`。失败时再次确认服务已停止，移走失败库并恢复原库，保留原始副本和失败现场。服务保持停止，核对版本和配置后再启动。每次尝试均保留独立目录，确认恢复成功后再按需清理。
+4. 自动回滚失败或脚本被强制中断时，保留 `<数据库>.restore.lock`。先检查进程及当前库和回滚目录中的三件套，确认完整恢复同一代文件后再移除空锁目录。为候选快照和回滚复制预留空间。
 
-手工等价命令：
-
-```bash
-systemctl stop powguard
-# 保住旧库三件套；回滚时原样放回
-for f in /var/lib/powguard/powguard.sqlite3 /var/lib/powguard/powguard.sqlite3-wal /var/lib/powguard/powguard.sqlite3-shm; do
-  [ -f "$f" ] && mv "$f" "$f.pre-restore"
-done
-install -m 0600 -o powguard -g powguard <备份文件> /var/lib/powguard/powguard.sqlite3
-powguard verify-keys --db /var/lib/powguard/powguard.sqlite3 --master-key "$POWGUARD_MASTER_KEY"
-systemctl start powguard
-```
+脚本需要支持 `check-db` 的运维程序。`POWGUARD_BIN` 可单独指向新版程序执行只读预检，systemd 仍按其 `ExecStart` 启动。
 
 ## 8. 升级与回滚
 
+升级时按顺序执行。任一步失败都应中止，保留当前二进制和快照。
+
 ```bash
-# 1) 构建新版本并保留旧二进制
+set -e
+# 1) 使用当前运行版本备份，核对脚本输出的实际文件名
+sudo BACKUP_DIR=/var/backups/powguard ./deploy/backup.sh
+read -r -p '输入上一步输出的完整快照路径 ' snapshot
+sudo test -s "$snapshot"
+sudo /usr/local/bin/powguard verify-keys --db "$snapshot" --master-key "$POWGUARD_MASTER_KEY"
+
+# 2) 保留旧二进制，停服后再替换
 sudo cp /usr/local/bin/powguard /usr/local/bin/powguard.prev
+sudo systemctl stop powguard
 sudo install -m 0755 dist/powguard-linux-amd64 /usr/local/bin/powguard
 
-# 2) 先备份（升级可能包含 schema 迁移）
-sudo BACKUP_DIR=/var/backups/powguard ./deploy/backup.sh
-
-# 3) 停服 → 启动（迁移在启动时自动执行，幂等）
-sudo systemctl stop powguard && sudo systemctl start powguard
+# 3) 服务启动时执行迁移
+sudo systemctl start powguard
 sudo systemctl status powguard --no-pager
 curl -fsS http://127.0.0.1:3000/healthz
+```
 
-# 4) 回滚：恢复旧二进制 + 旧备份
+需要回滚时，使用升级前的二进制和配套快照。
+
+```bash
 sudo systemctl stop powguard
 sudo cp /usr/local/bin/powguard.prev /usr/local/bin/powguard
-sudo MASTER_KEY="$POWGUARD_MASTER_KEY" ./deploy/restore.sh /var/backups/powguard/<升级前备份>
+sudo POWGUARD_BIN="$PWD/dist/powguard-linux-amd64" MASTER_KEY="$POWGUARD_MASTER_KEY" ./deploy/restore.sh "$snapshot"
 ```
 
 > 迁移只增不减（当前为 `0001`、`0002`）；回滚到旧二进制时若库已被新版本迁移，

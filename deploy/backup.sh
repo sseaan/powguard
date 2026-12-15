@@ -24,10 +24,10 @@ if [[ ! -f "$DB_PATH" ]]; then
   exit 1
 fi
 
-# VACUUM INTO 生成一致性快照，可在服务运行时执行（无需停服）
+umask 077
+# 清单只写文件名，以便和快照一起迁移。
 "$POWGUARD_BIN" backup --db "$DB_PATH" --out "$dest"
-
-sha256sum "$dest" > "${dest}.sha256"
+( cd "$BACKUP_DIR" && sha256sum "$(basename "$dest")" ) > "${dest}.sha256"
 chmod 0600 "$dest" "${dest}.sha256"
 
 # 校验备份可用：能打开并读取 schema
