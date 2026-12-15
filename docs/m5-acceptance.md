@@ -84,9 +84,11 @@ CAP_BUILTIN      = false（由空/非空 endpoint 推导）
 
 ## 5. 备份、恢复、升级
 
+以下记录对应 M5 当时的脚本。当前版本在停服前校验候选库，按次保留独立回滚目录，操作步骤见[部署文档](../deploy/README.md)。
+
 | 演练 | 结果 |
 |---|---|
-| `powguard backup` 在线快照 | 成功，生成 `.sha256`；`verify-keys` 全部密文可解 |
+| `powguard backup` 在线快照 | 成功，`backup.sh` 生成 `.sha256`，`verify-keys` 全部密文可解 |
 | 全量恢复 | `restore.sh`：停服 → 校验 → 保留 `.pre-restore*` → 放置备份 → verify-keys → 启动 → `/healthz`，通过 |
 | 回滚完整性 | 发现旧脚本只移动主库、删除 WAL 会丢数据；已修复为 `.pre-restore` + `-wal` + `-shm` 成组保留 |
 | master key 轮换 | 在备份副本上演练：新 key 校验通过，旧 key 被拒绝；未改动线上 key |

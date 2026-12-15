@@ -27,7 +27,7 @@ powguard is a Go implementation of a [Cap](https://github.com/tiagozip/cap) proo
 - **Lightweight WebUI**: overview, site management, integration snippets, secret reveal/rotate, live events over SSE, stats, and instance settings.
 - **Zero external runtime services**: pure-Go SQLite driver, builds with `CGO_ENABLED=0`; no Docker, Node, Redis, or Valkey.
 - **Pinned same-origin assets**: bundled widget and WASM with CORS headers for cross-site use, avoiding a hard dependency on jsDelivr.
-- **Operable**: `keyrotate` / `backup` / `verify-keys` subcommands, hardened systemd unit, Caddy reverse-proxy example, and backup/restore docs.
+- **Operable**: `keyrotate` / `backup` / `check-db` / `verify-keys` subcommands, hardened systemd unit, Caddy reverse-proxy example, and backup/restore docs.
 
 > **Status:** single-instance beta. Challenges and verification tokens live in process memory, so a restart invalidates unfinished challenges (the visitor solves once more). Multi-replica HA is intentionally out of scope.
 
@@ -54,7 +54,7 @@ Then open:
 - Default site: `twikoo` → `http://127.0.0.1:3000/twikoo/`
 - SQLite: `./powguard.sqlite3`
 
-On first start, if the database has no sites, powguard creates one using `POWGUARD_SITE_SLUG` and `POWGUARD_SITE_SECRET`. If no secret is supplied, a temporary one is generated and a warning is logged; use that only for local demos.
+On a database with no site history, powguard uses `POWGUARD_SITE_SLUG` and `POWGUARD_SITE_SECRET` to create the first site. If you omit the secret, it generates one and logs a warning. The site and both encrypted fields are committed together. Soft-deleting every site leaves the list empty across restarts. Startup checks all stored ciphertext with the configured master key before listening.
 
 Verify the full flow with `capsolve`:
 
@@ -106,11 +106,14 @@ Validated on Aliyun Shenzhen, Rocky Linux 10.2, Caddy 2.11.4, at `cap.mvr.cc`. S
 ```bash
 powguard version
 powguard backup      --db <path> --out <file>                       # online consistent snapshot
+powguard check-db    --db <path>                                    # schema and SQLite quick_check
 powguard verify-keys --db <path> --master-key <hex|b64>            # validate all ciphertext
 powguard keyrotate   --db <path> --old-key <k> --new-key <k>       # rotate the master key
 ```
 
-`keyrotate` re-encrypts all site secrets in a single transaction. Update `POWGUARD_MASTER_KEY` and restart the service afterwards.
+Maintenance commands require an existing powguard database and preserve its schema version. `backup`, `check-db` and `verify-keys` open the source read-only. Before an upgrade, take and verify a snapshot with the installed version. See the [restore procedure](deploy/README.md) for rollback directories and health checks.
+
+Stop the service before running `keyrotate`. It re-encrypts all site secrets in a single transaction. Update `POWGUARD_MASTER_KEY` and restart the service afterwards.
 
 ## Twikoo Integration
 
@@ -203,8 +206,13 @@ tools/capsolve/        end-to-end test and load-test CLI
 ```bash
 make test     # unit tests
 make race     # go test -race
-make check    # gofmt + vet + race (interop tests skip if oracle deps are absent)
-make oracle   # official package fixtures + bidirectional interop (run `cd tools/oracle && npm ci` first)
+make check    # read-only gofmt check + vet + race (interop tests skip if oracle deps are absent)
+make integration # process, restore, and event pipeline tests (including 42 s SSE deadline)
+make coverage # statement coverage profile (coverage.out)
+make bench    # Go benchmarks
+make oracle   # official fixtures in a temp dir + enforced interop (use `cd tools/oracle && npm ci` first)
+make fixtures # explicitly rewrite checked-in testdata/
+node --test web/tests/*.test.mjs # native JS module tests
 ```
 
 Pinned compatibility baseline (see [versions.lock](versions.lock)):
@@ -217,7 +225,7 @@ Pinned compatibility baseline (see [versions.lock](versions.lock)):
 | `capjs-core` | 0.1.18 | format-2 SHA-256 / scope interop |
 | Twikoo | 2.0.17 | External mode, real comment submission and negative cases |
 
-See [docs/protocol-notes.md](docs/protocol-notes.md) and [docs/compat-matrix.md](docs/compat-matrix.md) for protocol details, error semantics, and cross-checks.
+See [docs/protocol-notes.md](docs/protocol-notes.md) and [docs/compat-matrix.md](docs/compat-matrix.md) for protocol details, error semantics, and cross-checks. CI runs the same read-only format, vet, race, coverage, interop, integration, Linux build, and frontend checks on GitHub Actions.
 
 ## Status & Scope
 

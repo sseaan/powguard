@@ -82,6 +82,7 @@ internal/protocol/     format-1、format-2、PRNG、SHA-256 PoW、provider 边�
 internal/api/public/   challenge / redeem / siteverify、CORS、公开限流
 internal/api/admin/    登录、站点 CRUD、reveal/rotate、事件、统计、SSE
 internal/api/middleware/ 请求 ID、访问日志、body limit、Recover、真实 IP
+internal/site/         站点默认值、配置校验、首站点和管理端事务建站
 internal/policy/       站点解析、slug/协议校验、策略
 internal/store/memory/ challenge/token/limiter（一次性消费在锁内完成）
 internal/store/sqlite/ 迁移、站点、密钥、会话、事件、设置
@@ -142,26 +143,24 @@ CAP_SECRET_KEY   = <站点 secret>
 make build     # 本机 powguard + capsolve
 make test      # go test ./...
 make race      # go test -race ./...
-make check     # gofmt + vet + race（提交前必跑）
-make oracle    # 重新生成 fixture 并跑协议互操作
+make check     # 只读格式检查 + vet + race（提交前必跑，不改写文件）
+make integration # 进程、恢复与事件流水线回归（含 42 秒 SSE 写期限测试）
+make coverage  # 竞态关闭下的语句覆盖率（coverage.out）
+make bench     # Go 基准测试
+make oracle    # 在临时目录生成 fixture 并强制验证协议互操作（不改写 testdata）
+make fixtures  # 显式重写仓库内的固定 testdata
 make linux     # CGO_ENABLED=0 GOOS=linux GOARCH=amd64 静态产物
 ```
 
-`make oracle` 首次使用：
-
-```bash
-cd tools/oracle
-npm ci
-cd ../..
-make oracle
-```
+固定样例通过 `generatedAt` 注入时钟，不依赖运行测试的日期。`make oracle` 使用
+临时样例并核对两套协议的 Go → 官方方向确实执行；`make fixtures` 才覆盖仓库文件。
 
 ## 6. 修改流程
 
 ### 协议 / 兼容性
 
 1. 先查 `docs/protocol-notes.md` 与官方包源码，记录字段、错误语义和边界。
-2. 在 `tools/oracle` 生成或更新 fixture；同时验证“官方 → Go”和“Go → 官方”。
+2. 在 `tools/oracle` 生成或更新 fixture（`make oracle` 临时对拍、`make fixtures` 显式更新）；同时验证“官方 → Go”和“Go → 官方”。
 3. 更新 `internal/protocol/...` 与测试；确保 PRNG、一次性消费、跨站隔离、过期/重放用例。
 4. 更新 `versions.lock`、兼容矩阵和相关文档。
 5. 跑 `make check`、`make oracle`、浏览器矩阵与 Twikoo 回归。
@@ -181,9 +180,11 @@ make oracle
 
 ### WebUI
 
-- 页面在 `web/templates/`，逻辑在 `web/static/app.js`，样式在 `web/static/app.css`。
+- 页面模板在 `web/templates/`，各页脚本与共享模块在 `web/static/*.js`（原生 ES 模块，无构建步骤），样式在 `web/static/app.css`。
+- 事件页通过 `event_feed.js` 统一管理历史快照、SSE、断线轮询和取消；不再并发维护轮询定时器。
 - 不引入前端框架或构建链；图表用原生 SVG/CSS。
-- SSE `/admin/api/events/stream` 必须保留断线回退到分页轮询。
+- SSE `/admin/api/events/stream` 使用自增事件 ID 续传（`id:` / `Last-Event-ID` / `after_id`），必须保留断线回退到分页轮询。
+- 事件统计按 UTC 自然日、补零到完整窗口；配置编辑只提交变更字段，TTL 以秒编辑、整数毫秒存储。
 - 面板展示的配置必须与服务端实际行为一致；不能出现“面板已启用但服务端未生效”。
 
 ### 静态资产
@@ -203,11 +204,13 @@ make oracle
 
 ```bash
 make check
+make integration
+node --test web/tests/*.test.mjs
 ```
 
 发布/升级前必须全部通过：
 
-1. `make check`；
+1. `make check`、`make integration` 与前端 Node 测试；
 2. `make oracle`；
 3. 真实 Chromium：widget 0.1.63 + 同源 WASM 0.0.8，format-1 与 format-2 各完成一次；
 4. Twikoo 2.0.17 外接模式真实评论 + 负向用例（无 token、重放、错误 secret、跨站 token）；
@@ -227,7 +230,8 @@ make check
 - Caddy 日志目录 `/var/log/caddy` 必须由 caddy 用户可写。
 - 单实例：不要同时运行两个进程共用同一个 SQLite。
 - `POWGUARD_MASTER_KEY` 与数据库分开备份；恢复时先 `verify-keys`。
-- `restore.sh` 保留 `.pre-restore` + `-wal` + `-shm` 三件套；回滚时成组放回。
+- `restore.sh` 每次使用独立的 `.pre-restore.XXXXXXXX` 目录保留 `previous`、`previous-wal`、`previous-shm`。回滚时成组放回，停服不确定时禁止切换数据库。
+- 只有服务启动可建库和迁移。运维子命令使用已有库，备份与校验使用只读连接。新增迁移时同步检查 `validateSchema` 的版本兼容性。
 - `keyrotate` 在停服后执行，完成后同步更新 env 并重启。
 - 升级流程：备份 → 替换二进制 → 重启 → `/healthz` → 回滚保留 `powguard.prev`。
 

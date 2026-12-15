@@ -27,7 +27,7 @@ powguard 是 [Cap](https://github.com/tiagozip/cap) 工作量证明（PoW）验�
 - **轻量 WebUI**：概览、站点管理、集成片段、密钥 reveal/rotate、事件 SSE、统计、实例设置。
 - **单机零依赖**：纯 Go SQLite 驱动，`CGO_ENABLED=0` 可构建；无 Docker、Node、Redis/Valkey。
 - **同源静态资产**：内置钉版本的 widget 与 WASM，并为跨站使用提供 CORS 头，避免依赖 jsDelivr。
-- **可运维**：`keyrotate` / `backup` / `verify-keys` 子命令，systemd 加固示例，Caddy 反代与备份恢复文档。
+- **可运维**：`keyrotate` / `backup` / `check-db` / `verify-keys` 子命令，systemd 加固示例，Caddy 反代与备份恢复文档。
 
 > 当前为**单实例 beta**。challenge 与通行 token 保存在进程内存，重启会让未完成的挑战失效（访客重解一次即可）；不支持多副本 HA。
 
@@ -54,7 +54,7 @@ export POWGUARD_SITE_SECRET="$(openssl rand -hex 24)"
 - 默认站点：`twikoo` → `http://127.0.0.1:3000/twikoo/`
 - SQLite：`./powguard.sqlite3`
 
-首次启动若库中无站点，会用 `POWGUARD_SITE_SLUG` / `POWGUARD_SITE_SECRET` 创建首个站点；未提供 secret 时会生成临时值并打印 WARN，仅用于本机演示。
+数据库没有任何站点记录时，服务用 `POWGUARD_SITE_SLUG` 和 `POWGUARD_SITE_SECRET` 创建首个站点。未提供 secret 时会自动生成并打印警告。站点和两条密文在同一事务中提交。全部站点软删除后重启仍保留空列表。启动时服务会用实际配置的 master key 校验已有密文，通过后才开始监听。
 
 用 `capsolve` 自检完整链路：
 
@@ -106,11 +106,14 @@ powguard  127.0.0.1:3000
 ```bash
 powguard version
 powguard backup      --db <path> --out <file>                       # 在线一致性快照
+powguard check-db    --db <path>                                    # 检查表结构和 SQLite 完整性
 powguard verify-keys --db <path> --master-key <hex|b64>            # 密文可解性校验
 powguard keyrotate   --db <path> --old-key <k> --new-key <k>       # master key 轮换
 ```
 
-`keyrotate` 会重加密全部站点密钥，单事务执行；完成后需同步更新 `POWGUARD_MASTER_KEY` 并重启服务。
+运维命令要求数据库已存在，并保留原迁移版本。`backup`、`check-db`、`verify-keys` 只读打开源库。升级前先用当前版本备份并验证快照，恢复和回滚步骤见[部署文档](deploy/README.md)。
+
+停服后运行 `keyrotate`，在单个事务内重新加密全部站点密钥。完成后更新 `POWGUARD_MASTER_KEY` 并重启服务。
 
 ## Twikoo 集成
 
@@ -203,8 +206,13 @@ tools/capsolve/        测试与压测 CLI
 ```bash
 make test     # 单元测试
 make race     # go test -race
-make check    # gofmt + vet + race（oracle 依赖缺失时互操作测试自动跳过）
-make oracle   # 官方包 fixture 双向互操作（首次需 cd tools/oracle && npm ci）
+make check    # 只读格式检查 + vet + race（oracle 依赖缺失时互操作测试自动跳过）
+make integration # 进程、恢复与事件流水线测试（包含 42 秒 SSE 写期限）
+make coverage # 语句覆盖率分析（coverage.out）
+make bench    # Go 基准测试
+make oracle   # 临时目录生成官方 fixture 并强制验证互操作（首次需 cd tools/oracle && npm ci）
+make fixtures # 显式重写仓库内固定 testdata/
+node --test web/tests/*.test.mjs # 原生 JS 模块测试
 ```
 
 兼容性基线（钉版本，见 [versions.lock](versions.lock)）：
@@ -217,7 +225,7 @@ make oracle   # 官方包 fixture 双向互操作（首次需 cd tools/oracle &&
 | `capjs-core` | 0.1.18 | format-2 SHA-256 / scope 互操作 |
 | Twikoo | 2.0.17 | 外接模式真实评论提交与负向用例 |
 
-更细的协议字段、错误语义和交叉验证结果见 [docs/protocol-notes.md](docs/protocol-notes.md) 与 [docs/compat-matrix.md](docs/compat-matrix.md)。
+更细的协议字段、错误语义和交叉验证结果见 [docs/protocol-notes.md](docs/protocol-notes.md) 与 [docs/compat-matrix.md](docs/compat-matrix.md)。GitHub Actions CI 执行同一组只读格式、vet、竞态、覆盖率、互操作、集成、Linux 构建和前端检查。
 
 ## 状态与范围
 
