@@ -1,13 +1,13 @@
 {{define "sites.html"}}
 <h1>站点</h1>
-<div id="alert" class="alert"></div>
+<div id="alert" role="alert" class="alert"></div>
 
 <div class="panel">
   <h3 style="margin-top:0">新建站点</h3>
   <form id="create-form" class="grid cols-4">
     <div>
       <label for="c-slug">slug</label>
-      <input id="c-slug" type="text" placeholder="twikoo" required pattern="[a-z0-9_-]{1,32}">
+      <input id="c-slug" type="text" placeholder="twikoo" required pattern="[a-z0-9_\-]{1,32}">
       <div class="hint">小写字母、数字、- 或 _，1–32 位；创建后不可改</div>
     </div>
     <div>
@@ -29,10 +29,12 @@
 
 <h2>全部站点</h2>
 <div class="panel">
-  <table>
-    <thead><tr><th>slug</th><th>名称</th><th>协议</th><th>挑战参数</th><th>状态</th><th></th></tr></thead>
-    <tbody id="site-rows"></tbody>
-  </table>
+  <div class="table-scroll" role="region" aria-label="站点列表" tabindex="0">
+    <table>
+      <thead><tr><th scope="col">slug</th><th scope="col">名称</th><th scope="col">协议</th><th scope="col">挑战参数</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead>
+      <tbody id="site-rows"></tbody>
+    </table>
+  </div>
 </div>
 
 <div id="secret-modal" class="panel" style="display:none;margin-top:1rem">
@@ -42,78 +44,5 @@
   <div class="row end"><button id="secret-close">我已保存</button></div>
 </div>
 
-<script type="module">
-  import { api, el, showAlert, badge, protocolBadge, confirmAction, mountNav, ensureCSRF } from "/static/app.js";
-  ensureCSRF();
-  mountNav("sites");
-
-  async function load() {
-    try {
-      const data = await api("GET", "/admin/api/sites");
-      const tbody = el("#site-rows");
-      tbody.innerHTML = "";
-      if (!data.sites.length) {
-        tbody.innerHTML = '<tr><td colspan="6" class="empty">还没有站点，先在上面创建一个</td></tr>';
-        return;
-      }
-      for (const s of data.sites) {
-        const tr = document.createElement("tr");
-        const link = document.createElement("a");
-        link.href = `/admin/sites/${s.slug}`;
-        link.textContent = s.slug;
-        tr.append(
-          (() => { const td = document.createElement("td"); td.append(link); return td; })(),
-          (() => { const td = document.createElement("td"); td.textContent = s.name || "—"; return td; })(),
-          (() => { const td = document.createElement("td"); td.append(protocolBadge(s.protocol)); return td; })(),
-          (() => { const td = document.createElement("td"); td.className = "mono muted";
-                   td.textContent = `c${s.challenge_count} s${s.challenge_size} d${s.challenge_difficulty}`; return td; })(),
-          (() => { const td = document.createElement("td"); td.append(badge(s.enabled ? "启用" : "停用", s.enabled ? "ok" : "fail")); return td; })(),
-          (() => {
-            const td = document.createElement("td");
-            const del = document.createElement("button");
-            del.className = "danger";
-            del.textContent = "删除";
-            del.addEventListener("click", async () => {
-              if (!confirmAction(`软删除站点 ${s.slug}？旧 token 与事件仍保留审计。`)) return;
-              try {
-                await api("DELETE", `/admin/api/sites/${s.slug}`);
-                load();
-              } catch (e) { showAlert(el("#alert"), e.message); }
-            });
-            td.append(del);
-            return td;
-          })(),
-        );
-        tbody.append(tr);
-      }
-    } catch (e) {
-      showAlert(el("#alert"), e.message || String(e));
-    }
-  }
-
-  el("#create-form").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const body = {
-      slug: el("#c-slug").value.trim(),
-      name: el("#c-name").value.trim(),
-      protocol: el("#c-protocol").value,
-    };
-    try {
-      const data = await api("POST", "/admin/api/sites", body);
-      el("#secret-value").textContent = data.secret;
-      el("#secret-modal").style.display = "block";
-      el("#c-slug").value = ""; el("#c-name").value = "";
-      load();
-    } catch (err) {
-      showAlert(el("#alert"), err.message);
-    }
-  });
-
-  el("#secret-close").addEventListener("click", () => {
-    el("#secret-modal").style.display = "none";
-    el("#secret-value").textContent = "";
-  });
-
-  load();
-</script>
+<script type="module" src="/static/sites.js"></script>
 {{end}}

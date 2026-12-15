@@ -29,8 +29,8 @@ export class ApiError extends Error {
 }
 
 /** api 执行 JSON 请求；401 自动跳登录页。 */
-export async function api(method, path, body) {
-  const init = { method, headers: {}, credentials: "same-origin" };
+export async function api(method, path, body, signal) {
+  const init = { method, headers: {}, credentials: "same-origin", signal };
   if (body !== undefined) {
     init.headers["Content-Type"] = "application/json";
     init.body = JSON.stringify(body);
@@ -130,7 +130,10 @@ export function protocolBadge(p) {
 /** 渲染面包屑式标题栏（nav 高亮由各页脚本设置 data-nav） */
 export function mountNav(active) {
   document.querySelectorAll("header.topbar nav a").forEach((a) => {
-    if (a.dataset.nav === active) a.classList.add("active");
+    if (a.dataset.nav === active) {
+      a.classList.add("active");
+      a.setAttribute("aria-current", "page");
+    }
   });
 }
 

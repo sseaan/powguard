@@ -9,6 +9,7 @@ import (
 
 	"github.com/sseaan/powguard/internal/security/secretbox"
 	"github.com/sseaan/powguard/internal/security/session"
+	"github.com/sseaan/powguard/internal/store/model"
 	"github.com/sseaan/powguard/internal/store/sqlite"
 )
 
@@ -29,7 +30,6 @@ func newAssets(t *testing.T, adminEnabled bool) (*Assets, *sqlite.SessionRepo) {
 		Sessions:     session.NewManager(sessionRepo, 0),
 		Box:          box,
 		Sites:        sqlite.NewSiteRepo(db),
-		FirstSlug:    "twikoo",
 		AdminEnabled: adminEnabled,
 	}, sessionRepo
 }
@@ -58,6 +58,9 @@ func TestStaticAssets(t *testing.T) {
 	}{
 		{"/static/app.css", 200, "text/css", "no-store", false},
 		{"/static/app.js", 200, "javascript", "no-store", false},
+		{"/static/event_feed.js", 200, "javascript", "no-store", false},
+		{"/static/site_config.js", 200, "javascript", "no-store", false},
+		{"/static/demo.js", 200, "javascript", "no-store", false},
 		{"/static/vendor/cap.min.js", 200, "javascript", "public, max-age", true},
 		{"/static/vendor/cap_wasm_bg.wasm", 200, "application/wasm", "public, max-age", true},
 		{"/", 200, "text/html", "no-store", false},
@@ -90,6 +93,9 @@ func TestStaticAssets(t *testing.T) {
 
 func TestDemoPageRenders(t *testing.T) {
 	a, _ := newAssets(t, true)
+	if err := a.Sites.Create(&model.Site{Slug: "twikoo", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
 	mux := http.NewServeMux()
 	if err := a.Register(mux); err != nil {
 		t.Fatal(err)
@@ -176,9 +182,23 @@ func TestAdminGuards(t *testing.T) {
 			t.Errorf("概览页缺少 %q", want)
 		}
 	}
-	// 未登录时不应出现导航
-	if strings.Contains(body, "data-nav=\"overview\"") == false {
+	if !strings.Contains(body, "data-nav=\"overview\"") {
 		t.Error("概览页应有导航")
+	}
+	for page, script := range map[string]string{
+		"/admin": "overview", "/admin/sites": "sites", "/admin/sites/twikoo": "site_detail",
+		"/admin/events": "events", "/admin/settings": "settings",
+	} {
+		request := httptest.NewRequest(http.MethodGet, page, nil)
+		request.AddCookie(&http.Cookie{Name: "powguard_admin", Value: tok})
+		out := httptest.NewRecorder()
+		mux.ServeHTTP(out, request)
+		if out.Code != http.StatusOK || !strings.Contains(out.Body.String(), `src="/static/`+script+`.js"`) {
+			t.Fatalf("%s 缺少页面脚本", page)
+		}
+		if _, err := files.ReadFile("static/" + script + ".js"); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

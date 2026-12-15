@@ -30,13 +30,6 @@
 {{else if eq .Content "settings.html"}}{{template "settings.html" .}}
 {{end}}
 </main>
-{{if .Authed}}<script type="module">
-  import { api, setCSRF } from "/static/app.js";
-  document.getElementById("logout-btn")?.addEventListener("click", async () => {
-    try { await api("POST", "/admin/api/logout"); } catch {}
-    setCSRF("");
-    location.href = "/admin/login";
-  });
-</script>{{end}}
+{{if .Authed}}<script type="module" src="/static/layout.js"></script>{{end}}
 </body>
 </html>

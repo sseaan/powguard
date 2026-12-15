@@ -16,36 +16,21 @@
 </head>
 <body>
 <h1>powguard 验证演示</h1>
-<p class="meta">演示站点 slug：<code id="slug-out"></code> · widget <code>@cap.js/widget@0.1.63</code> · wasm <code>@cap.js/wasm@0.0.8</code>（同源加载）</p>
+{{if .Slug}}
+<p class="meta">演示站点 slug：<code id="slug-out">{{.Slug}}</code> · widget <code>@cap.js/widget@0.1.63</code> · wasm <code>@cap.js/wasm@0.0.8</code>（同源加载）</p>
 
 <script>
-  // 支持用 ?site=slug 切换演示站点（默认首站点）。
-  var slug = new URLSearchParams(location.search).get("site") || "{{.Slug}}";
-  // 关键：widget 默认从 jsDelivr 拉 WASM（大陆不可达），这里指向同源资产。
+  // 必须在 widget 脚本执行前指定同源 WASM。
   window.CAP_CUSTOM_WASM_URL = "/static/vendor/cap_wasm_bg.wasm";
 </script>
 <script src="/static/vendor/cap.min.js"></script>
 
 <cap-widget id="cw" data-cap-api-endpoint="/{{.Slug}}/"></cap-widget>
 
-<div id="result"></div>
-
-<script>
-  // cap-widget 懒读 data-cap-api-endpoint，此处设置即生效
-  document.getElementById("cw").setAttribute("data-cap-api-endpoint", "/" + slug + "/");
-  document.getElementById("slug-out").textContent = slug;
-  const cw = document.getElementById("cw");
-  const box = document.getElementById("result");
-  cw.addEventListener("solve", (e) => {
-    box.className = "ok";
-    box.innerHTML = "验证成功（token 见下，交给 Twikoo siteverify）：<token></token>";
-    box.querySelector("token").textContent = e.detail.token;
-  });
-  cw.addEventListener("error", (e) => {
-    if (!e.detail?.isCap) return;
-    box.className = "bad";
-    box.textContent = "验证失败：" + (e.detail.message || "unknown");
-  });
-</script>
+<div id="result" role="status"></div>
+<script type="module" src="/static/demo.js"></script>
+{{else}}
+<p>暂无可用站点，请先在管理面板创建或启用站点。</p>
+{{end}}
 </body>
 </html>

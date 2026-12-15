@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sseaan/powguard/internal/policy"
 	"github.com/sseaan/powguard/internal/security/secretbox"
 	"github.com/sseaan/powguard/internal/security/session"
 	"github.com/sseaan/powguard/internal/store/sqlite"
@@ -24,8 +25,8 @@ type Assets struct {
 	Sessions *session.Manager
 	Box      *secretbox.Box
 	Sites    *sqlite.SiteRepo
-	// FirstSlug 是演示页默认站点。
-	FirstSlug string
+	// 对外集成片段优先使用显式配置的地址。
+	PublicURL string
 	// AdminEnabled 为 false 时不注册 /admin 页面（整体禁用）。
 	AdminEnabled bool
 	// CookieSecure 由公开 URL 判定（与 admin API 保持一致）。
@@ -74,8 +75,15 @@ func (a *Assets) Register(mux *http.ServeMux) error {
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
-		// demo.html 是完整文档（无 layout），单独执行
-		_ = t.ExecuteTemplate(w, "demo.html", map[string]string{"Slug": a.FirstSlug})
+		slug, err := a.Sites.FirstEnabledSlug()
+		if err != nil {
+			http.Error(w, "site lookup failed", http.StatusInternalServerError)
+			return
+		}
+		if requested := r.URL.Query().Get("site"); slug != "" && policy.ValidSlug(requested) {
+			slug = requested
+		}
+		_ = t.ExecuteTemplate(w, "demo.html", map[string]string{"Slug": slug})
 	})
 
 	if !a.AdminEnabled {
@@ -84,9 +92,10 @@ func (a *Assets) Register(mux *http.ServeMux) error {
 	page := func(name, title string) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			data := map[string]any{
-				"Title":   title,
-				"Authed":  a.authed(r),
-				"Content": name,
+				"Title":     title,
+				"Authed":    name != "login.html", // 其它页面已通过 guard
+				"PublicURL": a.PublicURL,
+				"Content":   name,
 			}
 			var buf bytes.Buffer
 			if err := t.ExecuteTemplate(&buf, "layout.html", data); err != nil {

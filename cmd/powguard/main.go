@@ -18,6 +18,7 @@
 //
 //	powguard keyrotate   --db <path> --old-key <k> --new-key <k>   # master key 轮换
 //	powguard backup      --db <path> --out <file>                  # 一致性快照
+//	powguard check-db    --db <path>                               # 检查表结构与数据库完整性
 //	powguard verify-keys --db <path> --master-key <k>              # 密文可解性校验
 package main
 
@@ -29,6 +30,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -42,11 +44,10 @@ import (
 	"github.com/sseaan/powguard/internal/api/public"
 	"github.com/sseaan/powguard/internal/events"
 	"github.com/sseaan/powguard/internal/policy"
-	"github.com/sseaan/powguard/internal/protocol/format1"
 	"github.com/sseaan/powguard/internal/security/secretbox"
 	"github.com/sseaan/powguard/internal/security/session"
+	"github.com/sseaan/powguard/internal/site"
 	"github.com/sseaan/powguard/internal/store/memory"
-	"github.com/sseaan/powguard/internal/store/model"
 	"github.com/sseaan/powguard/internal/store/sqlite"
 	"github.com/sseaan/powguard/web"
 )
@@ -77,7 +78,7 @@ func parseMasterKey(s string) ([]byte, error) {
 }
 
 func main() {
-	// 运维子命令（keyrotate / backup / verify-keys）不启动 HTTP 服务
+	// 运维子命令不启动 HTTP 服务
 	if handled, code := runOps(os.Args); handled {
 		os.Exit(code)
 	}
@@ -108,7 +109,12 @@ func main() {
 	}
 	ephemeralMaster := false
 	if masterRaw == nil {
-		if has, _ := secretRepo.HasAnySecrets(); has {
+		has, err := secretRepo.HasAnySecrets()
+		if err != nil {
+			logger.Error("read stored key state failed", "err", err)
+			os.Exit(1)
+		}
+		if has {
 			logger.Error("库中已有加密密钥但未提供 POWGUARD_MASTER_KEY，拒绝启动（密文不可恢复）")
 			os.Exit(1)
 		}
@@ -127,26 +133,27 @@ func main() {
 		os.Exit(1)
 	}
 
-	// ---- 首站点 bootstrap（仅当库中无站点）
-	if n, _ := siteRepo.Count(); n == 0 {
+	// 恢复时以服务实际加载的配置再校验一次，避免错误配置通过健康检查。
+	if err := sqlite.VerifyAllSecrets(db, box); err != nil {
+		logger.Error("verify stored keys failed", "err", err)
+		os.Exit(1)
+	}
+
+	// 软删除保留站点历史。仅从未创建过站点的数据库需要引导。
+	hasSites, err := siteRepo.HasAnySites()
+	if err != nil {
+		logger.Error("read bootstrap state failed", "err", err)
+		os.Exit(1)
+	}
+	if !hasSites {
 		slug := env("POWGUARD_SITE_SLUG", "twikoo")
 		secret := os.Getenv("POWGUARD_SITE_SECRET")
-		ephemeralSiteSecret := false
-		if secret == "" {
-			buf := make([]byte, 24)
-			if _, err := rand.Read(buf); err != nil {
-				logger.Error("generate ephemeral site secret failed", "err", err)
-				os.Exit(1)
-			}
-			secret = hex.EncodeToString(buf)
-			ephemeralSiteSecret = true
-		}
-		if err := bootstrapSite(siteRepo, secretRepo, box, slug, secret); err != nil {
+		if _, err := site.Create(siteRepo, box, site.Defaults(slug, slug), secret); err != nil {
 			logger.Error("bootstrap site failed", "err", err)
 			os.Exit(1)
 		}
-		if ephemeralSiteSecret {
-			logger.Warn("POWGUARD_SITE_SECRET 未设置，首站点已生成临时 secret（重启失效，仅供本机演示）")
+		if secret == "" {
+			logger.Warn("POWGUARD_SITE_SECRET 未设置，首站点已自动生成 secret，请在管理面板确认")
 		}
 		logger.Info("bootstrapped first site", "slug", slug)
 	}
@@ -155,9 +162,9 @@ func main() {
 
 	// ---- 事件 sink（异步审计）
 	sink := events.NewSink(eventRepo, box.DeriveIPDigestKey(), 2048)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	sink.Start(ctx)
+	sink.Start(context.Background()) // HTTP 请求结束后再由 Close 排空
+	stopping, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
 	// ---- IP 提取模式
 	var ips *middleware.IPExtractor
@@ -197,6 +204,7 @@ func main() {
 		cookieSecure, _ = strconv.ParseBool(v)
 	}
 	adminEnabled := false
+	adminLimiter := memory.NewRateLimiter()
 	if adminKey := os.Getenv("POWGUARD_ADMIN_KEY"); adminKey != "" {
 		adminEnabled = true
 		adm := &admin.Handler{
@@ -206,8 +214,12 @@ func main() {
 			Sites:        siteRepo,
 			Secrets:      secretRepo,
 			Events:       eventRepo,
+			Sink:         sink,
+			Settings:     settingsRepo,
+			PublicURL:    publicURL,
+			Shutdown:     stopping.Done(),
 			Resolver:     resolver,
-			Limiter:      memory.NewRateLimiter(),
+			Limiter:      adminLimiter,
 			Clock:        func() int64 { return time.Now().UnixMilli() },
 			Logger:       logger,
 			CookieSecure: cookieSecure,
@@ -221,17 +233,11 @@ func main() {
 		logger.Warn("POWGUARD_ADMIN_KEY 未设置：管理面板已禁用")
 	}
 
-	// 首站点 slug 供 demo 页使用
-	firstSlug := env("POWGUARD_SITE_SLUG", "twikoo")
-	if sites, err := siteRepo.List(); err == nil && len(sites) > 0 {
-		firstSlug = sites[0].Slug
-	}
-
 	assets := &web.Assets{
 		Sessions:     session.NewManager(sessionRepo, 0),
 		Box:          box,
 		Sites:        siteRepo,
-		FirstSlug:    firstSlug,
+		PublicURL:    publicURL,
 		AdminEnabled: adminEnabled,
 		CookieSecure: cookieSecure,
 	}
@@ -255,8 +261,9 @@ func main() {
 	}
 
 	// 后台维护：惰性清理 + 事件保留期
-	cleanupStop := make(chan struct{})
+	cleanupDone := make(chan struct{})
 	go func() {
+		defer close(cleanupDone)
 		t := time.NewTicker(5 * time.Minute)
 		defer t.Stop()
 		for {
@@ -266,89 +273,62 @@ func main() {
 				pub.Challenges.DeleteExpired(now)
 				pub.Tokens.DeleteExpired(now)
 				pub.Nonces.DeleteExpired(now)
-				pub.Limiter.Cleanup(now, 10*60*1000)
+				pub.Limiter.CleanupExpired(now)
+				adminLimiter.CleanupExpired(now)
 				session.NewManager(sessionRepo, 0).Cleanup(now)
-				retention := model.DefaultEventRetentionDays
-				if raw, ok, _ := settingsRepo.Get(model.SettingEventRetentionDays); ok {
-					if v, err := strconv.Atoi(raw); err == nil && v > 0 {
-						retention = v
-					}
+				retention, err := settingsRepo.EventRetentionDays()
+				if err != nil {
+					logger.Error("read event retention failed", "err", err)
+					continue
 				}
-				eventRepo.DeleteOlderThan(now, retention)
-			case <-cleanupStop:
+				if _, err := eventRepo.DeleteOlderThan(now, retention); err != nil {
+					logger.Error("event cleanup failed", "err", err)
+				}
+			case <-stopping.Done():
 				return
 			}
 		}
 	}()
 
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		logger.Error("listen failed", "err", err)
+		os.Exit(1)
+	}
 	go func() {
-		logger.Info("powguard listening", "addr", addr, "admin", adminEnabled,
+		logger.Info("powguard listening", "addr", listener.Addr().String(), "admin", adminEnabled,
 			"db", dbPath, "ephemeral_master_key", ephemeralMaster)
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("listen failed", "err", err)
 			os.Exit(1)
 		}
 	}()
 
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
-	<-stop
+	<-stopping.Done()
+	stop()
 	logger.Info("shutting down")
-	close(cleanupStop)
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutdownCancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		logger.Error("shutdown failed", "err", err)
+		_ = srv.Close()
 	}
-	// 排空事件 sink 后再关库
-	sink.Close(shutdownCtx)
+	// 给排空和维护任务单独的预算，总等待时间低于 systemd 的 20 秒。
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer drainCancel()
+	if err := sink.Close(drainCtx); err != nil {
+		logger.Error("event drain failed", "err", err)
+		os.Exit(1)
+	}
+	select {
+	case <-cleanupDone:
+	case <-drainCtx.Done():
+		logger.Error("maintenance shutdown timed out")
+		os.Exit(1)
+	}
 	if err := db.Close(); err != nil {
 		logger.Error("db close failed", "err", err)
 	}
 	logger.Info("bye")
-}
-
-// bootstrapSite 建首站点并把 secret / signing key 加密入库。
-func bootstrapSite(sites *sqlite.SiteRepo, secrets *sqlite.SecretRepo, box *secretbox.Box, slug, secretPlain string) error {
-	m := &model.Site{
-		Slug:                slug,
-		Protocol:            policy.ProtocolFormat1,
-		Name:                slug,
-		Enabled:             true,
-		ChallengeCount:      format1.DefaultChallengeCount,
-		ChallengeSize:       format1.DefaultChallengeSize,
-		ChallengeDifficulty: format1.DefaultChallengeDifficulty,
-		ChallengeTTL:        format1.DefaultChallengeTTL,
-		TokenTTL:            format1.DefaultTokenTTL,
-		CORSAllowAll:        true,
-		RateLimitPerWindow:  30,
-		RateLimitWindowMs:   5000,
-	}
-	if err := sites.Create(m); err != nil {
-		return err
-	}
-	ciphertext, err := box.Seal([]byte(secretPlain), m.Slug, model.FieldSiteVerify)
-	if err != nil {
-		return err
-	}
-	if err := secrets.Put(&model.SiteSecret{
-		SiteID: m.ID, Field: model.FieldSiteVerify,
-		Ciphertext: ciphertext, SchemaVersion: 1,
-	}); err != nil {
-		return err
-	}
-	// format-2 签名密钥（内部使用，永不外发）
-	signPlain, err := format1.RandomHex(32)
-	if err != nil {
-		return err
-	}
-	signCT, err := box.Seal([]byte(signPlain), m.Slug, model.FieldSigning)
-	if err != nil {
-		return err
-	}
-	return secrets.Put(&model.SiteSecret{
-		SiteID: m.ID, Field: model.FieldSigning,
-		Ciphertext: signCT, SchemaVersion: 1,
-	})
 }
