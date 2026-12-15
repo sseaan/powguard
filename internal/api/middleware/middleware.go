@@ -66,12 +66,12 @@ func (r *statusRecorder) WriteHeader(code int) {
 	r.ResponseWriter.WriteHeader(code)
 }
 
-// Flush 透传 http.Flusher：SSE 等流式响应依赖它（否则 handler 无法判定可流式）。
-func (r *statusRecorder) Flush() {
-	if f, ok := r.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
+// FlushError 保留底层写入错误，供流式响应及时退出。
+func (r *statusRecorder) FlushError() error {
+	return http.NewResponseController(r.ResponseWriter).Flush()
 }
+
+func (r *statusRecorder) Flush() { _ = r.FlushError() }
 
 // Unwrap 让 http.ResponseController 能拿到原始 ResponseWriter。
 func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }

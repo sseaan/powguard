@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/sseaan/powguard/internal/api/middleware"
 	"github.com/sseaan/powguard/internal/api/public"
@@ -81,6 +82,7 @@ func newEnv(t *testing.T, mutate func(*Handler)) *adminEnv {
 		Box:          box,
 		Sites:        siteRepo,
 		Secrets:      secretRepo,
+		Settings:     sqlite.NewSettingsRepo(db),
 		Events:       eventRepo,
 		Resolver:     resolver,
 		Limiter:      memory.NewRateLimiter(),
@@ -465,11 +467,11 @@ func TestEventsAndStats(t *testing.T) {
 	}
 	evs, _ := m["events"].([]any)
 	if len(evs) != 2 {
-		t.Errorf("应查到 2 条事件：%v", m)
+		t.Fatalf("应查到 2 条事件：%v", m)
 	}
 	first, _ := evs[0].(map[string]any)
-	if first["reason"] != "invalid_solution" && first["type"] != "redeem" {
-		// 倒序：第一条应为最新插入
+	if first["reason"] != "invalid_solution" || first["type"] != "redeem" || first["id"] != m["cursor"] || first["id"] != float64(2) {
+		t.Fatalf("同毫秒事件应按 ID 倒序：%v", m)
 	}
 
 	resp, m = e.do(t, http.MethodGet, "/admin/api/stats?days=7", nil, e.auth("", cookie))
@@ -480,10 +482,14 @@ func TestEventsAndStats(t *testing.T) {
 		t.Errorf("stats 形状错误：%v", m)
 	}
 	daily, _ := m["daily"].([]any)
-	if len(daily) != 1 {
-		t.Errorf("应聚出一天：%v", m)
+	if len(daily) != 7 || daily[0].(map[string]any)["count"] != float64(0) {
+		t.Fatalf("应返回连续七天：%v", m)
 	}
-	day, _ := daily[0].(map[string]any)
+	reasons := m["reasons"].(map[string]any)
+	if len(reasons) != 1 || reasons["invalid_solution"] != float64(1) {
+		t.Fatalf("失败原因错误：%v", reasons)
+	}
+	day, _ := daily[6].(map[string]any)
 	if day["count"] != float64(2) || day["pass"] != float64(1) || day["fail"] != float64(1) {
 		t.Errorf("聚合数字错误：%v", day)
 	}
@@ -525,12 +531,13 @@ func (e *adminEnv) post(path string, body any) (*http.Response, map[string]any) 
 
 // TestEventStreamFlushes 验证 SSE：首帧 hello + Flush 生效。
 func TestEventStreamFlushes(t *testing.T) {
-	e := newEnv(t, nil)
+	stop := make(chan struct{})
+	e := newEnv(t, func(h *Handler) { h.Shutdown = stop })
 	_, cookie := e.login(t)
 
 	req, _ := http.NewRequest(http.MethodGet, e.srv.URL+"/admin/api/events/stream", nil)
 	req.Header.Set("Cookie", cookie)
-	resp, err := (&http.Client{}).Do(req)
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -549,6 +556,10 @@ func TestEventStreamFlushes(t *testing.T) {
 	first := string(buf[:n])
 	if !strings.Contains(first, "event: hello") {
 		t.Errorf("首帧应为 hello：%q", first)
+	}
+	close(stop)
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		t.Fatalf("SSE 停机退出失败：%v", err)
 	}
 }
 
